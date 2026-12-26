@@ -26,7 +26,11 @@ const byId = (id) => doc && doc.layers.find((L) => L.id === id);
 const selected = () => (sel ? byId(sel) : null);
 const unit = () => Math.max(doc.W, doc.H) / 1000;       // slider units to canvas pixels
 const nextId = () => "L" + doc.seq++;
-const editing = (el) => el && el.closest && el.closest("input, textarea, select, [contenteditable]");
+/** Keys the focused element needs itself (see M.fieldKeys); null when it is no form field. */
+function fieldKeys(el) {
+  const f = el && el.closest && el.closest("input, textarea, select, [contenteditable]");
+  return f ? M.fieldKeys(f.tagName, f.type) : null;
+}
 
 function setStatus(key, vars, error = false) {
   status = key ? { key, vars, error } : null;
@@ -85,7 +89,9 @@ function startDoc(d) {
   $("studio").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
 }
 
-function openBaseCanvas(c) {
+let baseSeq = 0, baseShown = 0;  // number of the last background asked for, and of the one in use
+function openBaseCanvas(c, n = ++baseSeq) {
+  baseShown = n;
   const src = addAsset(c);
   const d = { W: c.width, H: c.height, padTop: 0, padBottom: 0, bg: "#ffffff", layers: [], seq: 2 };
   d.layers.push(imageLayer(src, c, { x: c.width / 2, y: c.height / 2, w: c.width, h: c.height }, { base: true, locked: true }, "L1"));
@@ -93,9 +99,13 @@ function openBaseCanvas(c) {
   const scaled = c.srcW !== c.width;
   setStatus(scaled ? "mm.openedScaled" : "mm.opened", { w: c.srcW, h: c.srcH, pw: c.width, ph: c.height });
 }
-async function openBase(blob) { const c = await readPicture(blob, M.MAX_BASE, M.MAX_AREA); if (c) openBaseCanvas(c); }
+async function openBase(blob) {
+  const n = ++baseSeq, c = await readPicture(blob, M.MAX_BASE, M.MAX_AREA);
+  if (c && n > baseShown) openBaseCanvas(c, n);   // else a newer background was opened while this one was decoding
+}
 
 function openBlank() {
+  baseShown = ++baseSeq;
   const [w, h] = $("blank-size").value.split("x").map(Number);
   startDoc({ W: w, H: h, padTop: 0, padBottom: 0, bg: $("blank-color").value, layers: [], seq: 1 });
   setStatus("mm.blankMade", { w, h });
@@ -358,7 +368,7 @@ function onDown(e) {
   const [x, y] = canvasPoint(e);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return;   // the canvas has no size on screen yet
   try { ov.setPointerCapture(e.pointerId); } catch {}
-  const start = { pointerId: e.pointerId, tool };
+  const start = { pointerId: e.pointerId, tool, at: [x, y] };
   if (tool === "select") {
     const L = selected();
     if (L && !L.locked && !L.hidden) {
@@ -447,32 +457,60 @@ function onUp(e) {
   if (d.type === "move" || d.type === "resize" || d.type === "rot") { if (d.moved) commit(); else changed(); return; }
   if (d.type === "pen") { commit(); return; }
   if (d.type === "cover") return finishCover(d.a, d.b);
-  const T = byId(d.target.id);
+  let T = byId(d.target.id);
   if (!T) { changed(); return; }
-  // Sizes in canvas pixels become source pixels; the mean of both scales keeps a stretched photo fair.
-  const kx = T.crop.w / T.w, ky = T.crop.h / T.h, k = (kx + ky) / 2, feather = opt.feather * unit() * k;
-  let sh = null;
-  if (d.type === "erase") {
-    sh = { type: "stroke", pts: d.pts.map(([x, y]) => M.toSource(T, x, y)), r: opt.brush * unit() / 2 * k, feather };
-  } else if (d.type === "box" && Math.abs(d.ru) * scale > 2 && Math.abs(d.rv) * scale > 2) {
-    if (d.shape === "rect") {
-      const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => M.toSource(T, ...M.toCanvas(T, d.u + a * d.ru, d.v + b * d.rv)));
-      sh = { type: "poly", pts, feather };
-    } else {
-      const [cx, cy] = M.toSource(T, ...M.toCanvas(T, d.u, d.v));
-      sh = { type: "ellipse", cx, cy, rx: Math.abs(d.ru) * kx, ry: Math.abs(d.rv) * ky, feather };
-    }
-  } else if (d.type === "lasso" && d.pts.length >= 3) {
-    sh = { type: "poly", pts: d.pts.map(([x, y]) => M.toSource(T, x, y)), feather };
-  }
+  let sh = drawnShape(d, T);
   if (!sh) { changed(); return; }
-  if (d.tool === "hole") { T.holes = [...T.holes, sh]; commit(); setStatus("mm.holeDone"); return; }
+  if (d.tool === "hole") {
+    // A shape that misses the selected picture is meant for the one it was drawn on.
+    if (!hits(T, sh)) {
+      const [px, py] = d.at;
+      T = doc.layers.findLast((L) => L !== T && L.kind === "image" && !L.hidden && M.contains(L, px, py) && hits(L, drawnShape(d, L)));
+      if (!T) { changed(); setStatus("mm.needPicture", null, true); return; }
+      sel = T.id; sh = drawnShape(d, T);
+    }
+    T.holes = [...T.holes, sh]; commit(); setStatus("mm.holeDone"); return;
+  }
   // Cut out: keep only what is inside every cut so far, and shrink the layer to it so it is easy to move.
   const box = M.intersect(M.shapeBounds(sh), T.crop);
   if (!box) { changed(); return; }
   doc.layers[doc.layers.indexOf(T)] = M.cropTo({ ...T, clips: [...T.clips, sh] }, box);
   if (tool === "cut") setTool("select");
   commit(); setStatus("mm.cutDone");
+}
+
+/** The finished drag d as a shape in the source pixels of image layer T, or null if it is too small to use. */
+function drawnShape(d, T) {
+  // Sizes in canvas pixels become source pixels; the mean of both scales keeps a stretched photo fair.
+  const kx = T.crop.w / T.w, ky = T.crop.h / T.h, k = (kx + ky) / 2, feather = opt.feather * unit() * k;
+  if (d.type === "erase") {
+    return { type: "stroke", pts: d.pts.map(([x, y]) => M.toSource(T, x, y)), r: opt.brush * unit() / 2 * k, feather };
+  }
+  if (d.type === "box" && Math.abs(d.ru) * scale > 2 && Math.abs(d.rv) * scale > 2) {
+    const F = d.target, at = (a, b) => M.toSource(T, ...M.toCanvas(F, d.u + a * d.ru, d.v + b * d.rv));   // box and ellipse lie along F
+    if (d.shape === "rect") return { type: "poly", pts: [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => at(a, b)), feather };
+    if (F.rot !== T.rot) return { type: "poly", pts: Array.from({ length: 72 }, (_, i) => at(Math.cos(i * Math.PI / 36), Math.sin(i * Math.PI / 36))), feather };
+    const [cx, cy] = at(0, 0);
+    return { type: "ellipse", cx, cy, rx: Math.abs(d.ru) * kx, ry: Math.abs(d.rv) * ky, feather };
+  }
+  if (d.type === "lasso" && d.pts.length >= 3) return { type: "poly", pts: d.pts.map(([x, y]) => M.toSource(T, x, y)), feather };
+  return null;
+}
+
+/** Whether shape sh (without its soft edge) covers anything that can be seen of image layer L: a cut-out, an earlier
+ *  hole or a see-through part of the picture does not count. Checked on a small copy. */
+function hits(L, sh) {
+  const hard = { ...sh, feather: 0 }, box = M.intersect(M.shapeBounds(hard), L.crop), b = box && layerBitmap(L);
+  if (!b) return false;
+  const [w, h] = M.fitSize(box.w, box.h, 256), kx = b.width / L.crop.w, ky = b.height / L.crop.h;
+  const canvas = () => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+  const m = canvas(), mg = m.getContext("2d");
+  mg.setTransform(w / box.w, 0, 0, h / box.h, -box.x * w / box.w, -box.y * h / box.h);
+  paintShape(mg, hard, w / box.w);
+  const g = canvas().getContext("2d", { willReadFrequently: true });
+  g.drawImage(b, (box.x - L.crop.x) * kx, (box.y - L.crop.y) * ky, box.w * kx, box.h * ky, 0, 0, w, h);
+  g.globalCompositeOperation = "destination-in"; g.drawImage(m, 0, 0);
+  return !!M.alphaBounds(g.getImageData(0, 0, w, h).data, w, h);
 }
 
 /** Drop the drag in progress and go back to the last saved state. */
@@ -496,11 +534,12 @@ function sampleAround(rect, skipId) {
     drawDoc(g, doc, (L) => L.id !== skipId);
   } else drawDoc(ctx, doc);
   const ring = Math.max(2, Math.round(unit() * 3));
-  const x0 = Math.max(0, Math.floor(rect.x - ring)), y0 = Math.max(0, Math.floor(rect.y - ring));
-  const x1 = Math.min(doc.W, Math.ceil(rect.x + rect.w + ring)), y1 = Math.min(doc.H, Math.ceil(rect.y + rect.h + ring));
+  const b = M.ringBounds(rect, ring);
+  const x0 = Math.max(0, Math.floor(b.x)), y0 = Math.max(0, Math.floor(b.y));
+  const x1 = Math.min(doc.W, Math.ceil(b.x + b.w)), y1 = Math.min(doc.H, Math.ceil(b.y + b.h));
   if (x1 <= x0 || y1 <= y0) return "#ffffff";
   const img = g.getImageData(x0, y0, x1 - x0, y1 - y0);
-  const rgb = M.borderAverage(img.data, img.width, img.height, { x: rect.x - x0, y: rect.y - y0, w: rect.w, h: rect.h }, ring);
+  const rgb = M.borderAverage(img.data, img.width, img.height, { x: rect.x - x0, y: rect.y - y0, w: rect.w, h: rect.h, rot: rect.rot }, ring);
   return rgb ? M.toHex(rgb) : "#ffffff";
 }
 function finishCover(a, b) {
@@ -612,13 +651,15 @@ function revert() {
 }
 function syncUndo() { $("undo").disabled = !hist.canUndo; $("redo").disabled = !hist.canRedo; }
 function undoRedo(redo) {
-  if (drag) return;
-  flushNudge();
+  if (drag || !doc) return;
+  // A change that is still live (arrow keys, an open color picker) becomes a step first, so it is what gets undone.
+  if (nudgeTimer || JSON.stringify(doc) !== JSON.stringify(hist.stack[hist.at])) commit();
   penLayer = null;   // ids are reused after undo, so the pen must not trust an old id
   const d = redo ? hist.redo() : hist.undo();
   if (!d) return;
   doc = d; drag = null;
   if (sel && !byId(sel)) sel = null;
+  panelFor = null;   // show the restored values in every field, the focused slider included
   syncUndo(); render(); syncPanels();
 }
 
@@ -674,7 +715,7 @@ function setCaption(which, on) {
   if (on) {
     const y = which === "top" ? h / 2 : doc.H - h / 2;
     hist.push(doc);   // the band and its text are two steps, so undo can take the text away first
-    addText({ caption: which, y, w: doc.W * 0.94, h: h * 0.84, fill: "#000000", strokeW: 0, font: "gothic", size: Math.round(h * 0.5) });
+    addText({ caption: which, y, w: doc.W * 0.94, h: h * 0.84, fill: M.readableOn(doc.bg), strokeW: 0, font: "gothic", size: Math.round(h * 0.5) });
   } else commit();
 }
 
@@ -798,6 +839,10 @@ function wire() {
     const f = [...(cd?.files ?? [])].find((x) => x.type.startsWith("image/"))
       || [...(cd?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"))?.getAsFile();
     if (!f) return;
+    // Cells copied from a spreadsheet hold their words and a picture of them: in a text box the words are meant.
+    // A file copied in macOS Finder comes with its own name as the text; that is still a picture.
+    const words = [...(cd.items ?? [])].some((i) => i.kind === "string" && i.type === "text/plain") && !["", f.name].includes(cd.getData?.("text/plain"));
+    if (words && fieldKeys(e.target) === "text") return;
     e.preventDefault();
     if (!doc) { openBase(f); return; }
     const c = await readPicture(f, M.MAX_BASE, M.MAX_AREA);
@@ -859,7 +904,7 @@ function wire() {
     doc.layers[i] = M.cropTo({ ...L, clips: [], holes: [] }, { x: 0, y: 0, w: a.width, h: a.height });
     commit();
   });
-  $("patch-auto").addEventListener("click", () => edit((L) => { L.color = sampleAround({ x: L.x - L.w / 2, y: L.y - L.h / 2, w: L.w, h: L.h }, L.id); }));
+  $("patch-auto").addEventListener("click", () => edit((L) => { L.color = sampleAround({ x: L.x - L.w / 2, y: L.y - L.h / 2, w: L.w, h: L.h, rot: L.rot }, L.id); }));
   $("to-back").addEventListener("click", () => reorder("bottom"));
   $("down").addEventListener("click", () => reorder("down"));
   $("up").addEventListener("click", () => reorder("up"));
@@ -884,19 +929,19 @@ function wire() {
   $("ink-cancel").addEventListener("click", () => { $("ink-dlg").close(); ink = null; });
 
   window.addEventListener("keydown", (e) => {
-    const typing = editing(e.target);
+    const keys = fieldKeys(e.target), blocked = keys === "text" || !doc || $("ink-dlg").open;
     if (e.altKey || (e.getModifierState && e.getModifierState("AltGraph"))) return;   // AltGr types letters (ó, ś) on some keyboards
     if (drag && e.key !== "Escape") return;
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
       if (k === "o") { e.preventDefault(); $("file").click(); }
       else if (k === "s") { e.preventDefault(); save(); }
-      else if (!typing && doc && k === "z") { e.preventDefault(); undoRedo(e.shiftKey); }
-      else if (!typing && doc && k === "y") { e.preventDefault(); undoRedo(true); }
-      else if (!typing && doc && k === "d") { e.preventDefault(); duplicate(); }
+      else if (!blocked && k === "z") { e.preventDefault(); undoRedo(e.shiftKey); }
+      else if (!blocked && k === "y") { e.preventDefault(); undoRedo(true); }
+      else if (!blocked && k === "d") { e.preventDefault(); duplicate(); }
       return;
     }
-    if (typing || !doc || $("ink-dlg").open) return;
+    if (blocked || (keys === "arrows" && e.key !== "Delete" && e.key !== "Backspace")) return;
     if (e.key === "Escape") { if (drag) revertDrag(); else if (tool !== "select") setTool("select"); else { sel = null; changed(); } return; }
     const L = selected();
     if (!L || L.locked) return;

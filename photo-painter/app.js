@@ -213,8 +213,9 @@ function wire() {
   $("save").addEventListener("click", save);
   window.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey) {
-      if (e.key === "o") { e.preventDefault(); $("file").click(); }
-      if (e.key === "s") { e.preventDefault(); save(); }
+      const k = e.shiftKey ? "" : e.key.toLowerCase();   // with Caps Lock on, Ctrl+S arrives as "S"
+      if (k === "o") { e.preventDefault(); $("file").click(); }
+      if (k === "s") { e.preventDefault(); save(); }
       return;
     }
     // Space pauses while a painting is running, unless it is pressing a control. Otherwise it scrolls as usual.

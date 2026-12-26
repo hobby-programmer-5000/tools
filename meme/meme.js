@@ -80,6 +80,17 @@ export function fitText(text, boxW, boxH, maxSize, measureAt, stroke = 0) {
   return tryAt(lo);
 }
 
+// ------------------------------------------------------------------ keyboard
+
+/** What a focused form field needs the keyboard for: "text" (all keys), "arrows" (a slider or a list), or null
+ *  (a color box, a check box). The page's own shortcuts work with the keys a field does not need. */
+export function fieldKeys(tag, type) {
+  tag = tag.toLowerCase();
+  if (tag === "select" || (tag === "input" && type === "range")) return "arrows";
+  if (tag === "input" && ["checkbox", "radio", "color", "file", "button"].includes(type)) return null;
+  return "text";
+}
+
 // ------------------------------------------------------------------ geometry
 // Every layer has a center (x, y), a size (w, h), a rotation rot in radians and flip (mirrored left-right).
 // Image and ink layers also have crop, the part of their source shown, in source pixels.
@@ -114,6 +125,7 @@ export function corners(L) {
   const w = L.w / 2, h = L.h / 2;
   return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([u, v]) => toCanvas(L, u, v));
 }
+const THIN = 8;                  // a layer this many times longer than wide is resized by its length
 const HANDLES = { nw: [-1, -1], ne: [1, -1], se: [1, 1], sw: [-1, 1] };
 
 /** Which handle is at (px, py): a corner, "rot" or null. r is the grab radius. The rotate handle is rotGap above
@@ -130,9 +142,14 @@ export function resizeFrom(L, handle, px, py, keepRatio) {
   const [sx, sy] = HANDLES[handle];
   const ax = -sx * L.w / 2, ay = -sy * L.h / 2;          // the fixed corner, in layer space
   const [u, v] = toLocal(L, px, py);
-  let w = Math.max(MIN_BOX, (u - ax) * sx), h = Math.max(MIN_BOX, (v - ay) * sy);
+  // A side that is already under MIN_BOX (a thin pen line) must not jump up to it.
+  let w = Math.max(Math.min(MIN_BOX, L.w), (u - ax) * sx), h = Math.max(Math.min(MIN_BOX, L.h), (v - ay) * sy);
   if (keepRatio) {
-    const k = Math.max(w / L.w, h / L.h, MIN_BOX / Math.min(L.w, L.h));
+    const long = Math.max(L.w, L.h), short = Math.min(L.w, L.h);
+    // On a thin line a few pixels across it would count as a big change, so only its length is followed.
+    const thin = short < MIN_BOX || long > THIN * short;
+    const pull = !thin ? Math.max(w / L.w, h / L.h) : L.w >= L.h ? w / L.w : h / L.h;
+    const k = Math.max(pull, Math.min(1, MIN_BOX / (thin ? long : short)));
     w = L.w * k; h = L.h * k;
   }
   const [x, y] = toCanvas(L, ax + sx * w / 2, ay + sy * h / 2);
@@ -277,12 +294,27 @@ export function alphaBounds(rgba, w, h, min = 8) {
   return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
 }
 
+/** Box { x, y, w, h } around rect grown by ring on every side. rect may be turned about its center by rect.rot. */
+export function ringBounds(rect, ring) {
+  const pts = corners({ x: rect.x + rect.w / 2, y: rect.y + rect.h / 2, w: rect.w + 2 * ring, h: rect.h + 2 * ring, rot: rect.rot });
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+
 /**
  * Average color of the ring of pixels just outside rect (ring pixels wide), for covering old text with the
- * color around it. Transparent pixels are skipped. Falls back to the inside of rect, then to null.
+ * color around it. rect may be turned about its center by rect.rot. Transparent pixels are skipped. Falls back
+ * to the inside of rect, then to null.
  */
 export function borderAverage(rgba, w, h, rect, ring = 3) {
-  const x0 = Math.round(rect.x), y0 = Math.round(rect.y), x1 = Math.round(rect.x + rect.w), y1 = Math.round(rect.y + rect.h);
+  let x0 = Math.round(rect.x), y0 = Math.round(rect.y), x1 = Math.round(rect.x + rect.w), y1 = Math.round(rect.y + rect.h);
+  let inRect = (x, y) => x >= x0 && x < x1 && y >= y0 && y < y1, near = () => true;
+  if (rect.rot) {
+    const box = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2, w: rect.w, h: rect.h, rot: rect.rot }, b = ringBounds(rect, 0);
+    x0 = Math.floor(b.x); y0 = Math.floor(b.y); x1 = Math.ceil(b.x + b.w); y1 = Math.ceil(b.y + b.h);
+    inRect = (x, y) => contains(box, x + 0.5, y + 0.5);
+    near = (x, y) => contains(box, x + 0.5, y + 0.5, ring);
+  }
   const avg = (keep) => {
     let r = 0, g = 0, b = 0, n = 0;
     for (let y = Math.max(0, y0 - ring); y < Math.min(h, y1 + ring); y++) for (let x = Math.max(0, x0 - ring); x < Math.min(w, x1 + ring); x++) {
@@ -293,8 +325,7 @@ export function borderAverage(rgba, w, h, rect, ring = 3) {
     }
     return n ? [r / n, g / n, b / n].map(Math.round) : null;
   };
-  const inRect = (x, y) => x >= x0 && x < x1 && y >= y0 && y < y1;
-  return avg((x, y) => !inRect(x, y)) || avg(inRect);
+  return avg((x, y) => near(x, y) && !inRect(x, y)) || avg(inRect);
 }
 export const toHex = (rgb) => "#" + rgb.map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, "0")).join("");
 export function fromHex(hex) {
@@ -302,6 +333,12 @@ export function fromHex(hex) {
   if (!m) return [0, 0, 0];
   const n = parseInt(m[1], 16);
   return [n >> 16, (n >> 8) & 255, n & 255];
+}
+/** Black or white, whichever can be read better on the color hex (WCAG contrast; always at least 4.5:1). */
+export function readableOn(hex) {
+  const [r, g, b] = fromHex(hex).map((v) => (v <= 10 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+  const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return (l + 0.05) / 0.05 >= 1.05 / (l + 0.05) ? "#000000" : "#ffffff";
 }
 
 /** File name for a saved meme, from the time only (never from what was typed or opened). */

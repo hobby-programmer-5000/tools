@@ -10,6 +10,7 @@ const ZOOMS = ["fit", 10, 25, 50, 100, 200];
 const MAX_VIEW = 16000; // canvas side cap for previews
 
 const state = { file: null, bmp: null, name: "", ratioKey: S.DEFAULT_RATIO, fit: S.DEFAULT_FIT, busy: false, cancel: false };
+let loadSeq = 0, shown = 0;   // number of the last picture asked for, and of the one on the page
 
 // ------------------------------------------------------------------ text
 function applyLang() {
@@ -237,14 +238,17 @@ async function run(kind) {
 async function load(file) {
   if (!file) return;
   if (file.size === 0) { setStatus(t("sf.empty"), true); return; }
+  const mine = ++loadSeq;
   try {
     const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    if (mine < shown) { bmp.close(); return; }   // a newer picture was opened while this one was decoding
     const px = bmp.width * bmp.height;
     if (px > S.MAX_PIXELS) {
       bmp.close();
       setStatus(t("sf.tooLarge", { mp: Math.round(px / 1e6) }), true);
       return;
     }
+    shown = mine;
     state.bmp?.close?.();
     Object.assign(state, { file, bmp, name: file.name.replace(/\.[^.]+$/, "") || "image" });
     blurBg = null;
@@ -253,7 +257,7 @@ async function load(file) {
     $("save").disabled = false; $("save-dir").disabled = false;
     autoCount();
   } catch {
-    setStatus(t("sf.notImage"), true);
+    if (mine >= shown) setStatus(t("sf.notImage"), true);
   }
 }
 
@@ -283,8 +287,9 @@ function wire() {
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && state.busy) { state.cancel = true; return; }
     if (!(e.ctrlKey || e.metaKey)) return;
-    if (e.key === "o") { e.preventDefault(); $("file").click(); }
-    if (e.key === "s") { e.preventDefault(); $("save").click(); }
+    const k = e.shiftKey ? "" : e.key.toLowerCase();   // with Caps Lock on, Ctrl+S arrives as "S"
+    if (k === "o") { e.preventDefault(); $("file").click(); }
+    if (k === "s") { e.preventDefault(); $("save").click(); }
   });
   let job; new ResizeObserver(() => { clearTimeout(job); job = setTimeout(render, 120); }).observe($("src-scroll"));
   for (const id of ["src-scroll", "prev-scroll"]) $(id).addEventListener("wheel", (e) => {

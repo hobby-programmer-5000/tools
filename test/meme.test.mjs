@@ -90,6 +90,24 @@ test("mm2b. resizing keeps the opposite corner fixed; rotating snaps to 15 degre
   near(Math.round(snapped / (Math.PI / 12)) * (Math.PI / 12), snapped);
 });
 
+test("mm2c. a thin line gets shorter when its corner is dragged inward, and never jumps up to the smallest box", () => {
+  const line = { x: 300, y: 200, w: 400, h: 6, rot: 0, flip: false };
+  for (const [px, py] of [[400, 201.5], [400, 203], [400, 212]]) {   // the se corner, 100 px inward; the hand drifts up or down
+    const r = M.resizeFrom(line, "se", px, py, true);
+    near(r.w, 300); near(r.h, 4.5);
+    near(r.x - r.w / 2, 100); near(r.y - r.h / 2, 197);
+  }
+  near(M.resizeFrom(line, "se", 700, 203, true).w, 600);              // outward it grows
+  near(M.resizeFrom(line, "se", -900, 203, true).w, M.MIN_BOX);       // past the other end: still something to grab
+  const upright = M.resizeFrom({ ...line, w: 6, h: 400, rot: 0.3 }, "nw", ...M.toCanvas({ ...line, rot: 0.3 }, -3, -100), true);
+  near(upright.h, 300); near(upright.w, 4.5);
+  assert.ok(M.resizeFrom({ ...line, h: 30 }, "se", 400, 215, true).w < 301, "a slightly wavy line too");
+  const free = M.resizeFrom(line, "se", 400, 203, false);
+  near(free.w, 300); near(free.h, 6);
+  // A layer that is not thin keeps its smallest side.
+  near(M.resizeFrom({ ...line, w: 60, h: 40 }, "se", 0, 0, true).h, M.MIN_BOX);
+});
+
 test("mm3. lasso inside/outside, concave shape included", () => {
   const C = [[0, 0], [100, 0], [100, 100], [60, 100], [60, 40], [40, 40], [40, 100], [0, 100]];   // a U
   assert.ok(M.pointInPolygon(C, 20, 80));
@@ -158,6 +176,21 @@ test("mm5. cover color is the average of the ring around the box", () => {
   assert.deepEqual(M.borderAverage(one, 1, 1, { x: 0, y: 0, w: 1, h: 1 }), [10, 20, 30]);
   assert.equal(M.toHex([150, 150, 100]), "#969664");
   assert.deepEqual(M.fromHex("#969664"), [150, 150, 100]);
+});
+
+test("mm5b. cover color around a turned box, and readable text on any color", () => {
+  // A dark band runs from corner to corner; the box lies in it, turned by 45 degrees.
+  const w = 100, h = 100, rgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) { const v = Math.abs((i % w) - Math.floor(i / w)) < 15 ? 20 : 250; rgba.set([v, v, v, 255], i * 4); }
+  const rect = { x: 20, y: 45, w: 60, h: 10 };
+  assert.deepEqual(M.borderAverage(rgba, w, h, { ...rect, rot: Math.PI / 4 }, 3), [20, 20, 20]);
+  assert.ok(M.borderAverage(rgba, w, h, rect, 3)[0] > 100, "not turned, it sticks out of the band");
+  assert.deepEqual(M.ringBounds(rect, 3), { x: 17, y: 42, w: 66, h: 16 });
+  const lum = (hex) => { const [r, g, b] = M.fromHex(hex).map((v) => (v <= 10 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  for (const hex of ["#000000", "#ffffff", "#ff0000", "#0000ff", "#777777", "#747474", "#808080", "#00ff00"]) {
+    const [a, b] = [lum(hex), lum(M.readableOn(hex))].sort((p, q) => q - p);
+    assert.ok((a + 0.05) / (b + 0.05) >= 4.5, `${M.readableOn(hex)} on ${hex}`);
+  }
 });
 
 test("mm6. undo and redo restore exact states and keep at most the limit", () => {
