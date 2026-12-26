@@ -45,7 +45,7 @@ test/                            node:test
 
 - 사용자가 입력한 내용은 네트워크로 보내지 않는다. 저장은 그 브라우저 안(설정은 localStorage, 이미지는 IndexedDB)에만, 실패해도 페이지가 돌아가게 try/catch로 감싼다.
 - 빌드 단계 없음. 외부 라이브러리는 한 번 번들해서 `vendor/`에 커밋하고 만든 방법을 `vendor/README.md`에 남긴다.
-- X 글자 수는 twitter-text의 `parseTweet`이 정한다. 내역(breakdown)은 그 합이 공식 값과 같아야 한다 (테스트).
+- X 글자 수는 twitter-text의 `parseTweet`이 정한다. 내역(breakdown)은 그 합이 공식 값과 같아야 한다 (테스트). 단, 번들이 모르는 새 결합 이모지는 `counter.js`가 한 개(2자)로 센다.
 - 텍스트 대비는 밝게/어둡게 모두 WCAG AA(4.5:1) 이상.
 
 ## 하지 말 것

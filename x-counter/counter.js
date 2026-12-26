@@ -1,6 +1,7 @@
 // Counting logic for the X post length counter. No DOM here, so it can be tested in Node.
-// The official number always comes from twitter-text's parseTweet. The breakdown walks
-// the text the same way parseTweet does, and a test checks that the two always agree.
+// The breakdown walks the text the same way twitter-text's parseTweet does, and a test checks that
+// the two agree. The one difference is on purpose: twitter-text's emoji list is old and counts the parts
+// of a newer combined emoji one by one, so whole emoji are also found here (EMOJI below).
 
 (function (root, factory) {
   if (typeof module === "object" && module.exports) module.exports = factory;
@@ -12,6 +13,11 @@
   const base = tt.configs.defaults;
   // Characters X refuses to post (twitter-text's invalid_chars_group).
   const INVALID = /[\uFFFE\uFEFF\uFFFF]/;
+  // One emoji as a reader sees it: with a skin tone, joined by U+200D, in emoji style (U+FE0F), or a single
+  // character that is an emoji by itself. Digits, #, *, keycaps and flags are left to twitter-text.
+  const PART = "(?:\\p{Emoji_Modifier_Base}\\p{Emoji_Modifier}|\\p{Extended_Pictographic}\\uFE0F?)";
+  const EMOJI = new RegExp(PART + "(?:\\u200D" + PART + ")+|\\p{Emoji_Modifier_Base}\\p{Emoji_Modifier}"
+    + "|\\p{Extended_Pictographic}\\uFE0F|(?=\\p{Extended_Pictographic})\\p{Emoji_Presentation}", "gu");
 
   function configFor(limit) {
     return Object.assign({}, base, { maxWeightedTweetLength: limit });
@@ -35,6 +41,12 @@
     const emoji = base.emojiParsingEnabled ? tt.parseEmoji(text) : [];
     const urlAt = new Map(urls.map((u) => [u.indices[0], u.indices[1]]));
     const emojiAt = new Map(emoji.map((e) => [e.indices[0], e.indices[1]]));
+    if (base.emojiParsingEnabled) {
+      for (const m of text.matchAll(EMOJI)) {
+        const end = m.index + m[0].length;
+        if (end > (emojiAt.get(m.index) || 0)) emojiAt.set(m.index, end);
+      }
+    }
 
     const out = { single: 0, double: 0, other: 0, otherUnits: 0, links: 0, emoji: 0, units: 0, cutAt: -1 };
     const add = (at, units) => {
@@ -71,24 +83,25 @@
     limit = limit || LIMITS.standard;
     // parseTweet works on NFC text; show and cut that same text so indices line up.
     const text = (rawText || "").normalize("NFC");
-    const parsed = tt.parseTweet(text, configFor(limit));
+    // Its length can be too high for newer emoji, so it only says whether the text is allowed at all.
+    const parsed = tt.parseTweet(text, configFor(Infinity));
     const parts = breakdown(text, limit);
-    const over = parsed.weightedLength > limit;
+    const over = parts.weighted > limit;
     return {
       text,
       limit,
-      weighted: parsed.weightedLength,
-      remaining: limit - parsed.weightedLength,
+      weighted: parts.weighted,
+      remaining: limit - parts.weighted,
       over,
       empty: text.length === 0,
       // X will not post text that is only spaces and line breaks.
       blank: text.length > 0 && text.trim().length === 0,
       // X will not post text containing U+FFFE, U+FEFF or U+FFFF (often an invisible BOM).
       invalid: INVALID.test(text),
-      valid: parsed.valid,
+      valid: parsed.valid && !over,
       // Index (UTF-16, in `text`) where the cut-off part starts, or -1 when it all fits.
       cutAt: over ? parts.cutAt : -1,
-      ratio: Math.min(parsed.weightedLength / limit, 1),
+      ratio: Math.min(parts.weighted / limit, 1),
       parts,
     };
   }

@@ -56,6 +56,31 @@ test("4. emoji count 2, including joined sequences", () => {
   }
 });
 
+test("4b. a combined emoji counts 2 even when twitter-text does not know it yet", () => {
+  const one = ["❤️‍🔥", "❤‍🔥", "😮‍💨", "😶‍🌫️", "🫶🏻", "🫱🏻‍🫲🏿", "🧑🏽‍🚀", "🐦‍🔥", "🙂‍↔️", "🧑‍🧑‍🧒", "👩🏼‍❤️‍💋‍👨🏾", "🫶", "🫠", "👍", "❤️", "☎️", "🏴‍☠️"];
+  for (const e of one) {
+    const a = analyze(e);
+    assert.equal(a.weighted, 2, e);
+    assert.equal(a.parts.emoji, 1, e);
+    assert.equal(analyze(`a${e}${e}가`).weighted, 1 + 2 + 2 + 2, `next to other text: ${e}`);
+    const long = analyze("a".repeat(279) + e);
+    assert.equal(long.over, true);
+    assert.equal(long.cutAt, 279, "an emoji is never cut in the middle: " + e);
+    assert.equal(long.valid, false);
+    assert.equal(analyze("a".repeat(278) + e).valid, true, e);
+  }
+});
+
+test("4c. what is no combined emoji still counts exactly as twitter-text counts it", () => {
+  const same = ["1", "#", "*", "0123456789#*", "1️⃣", "#️⃣", "*️⃣", "1️", "🇰🇷", "🇰🇷🇯🇵", "🇰", "🇦🇦", "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "©", "®", "™", "©️", "❤", "✔", "↔", "🏻", "👍👍", "🔥🏻", "a\u200Db", "क्‍ष", "가‍나", "\u200D", "\uFE0F", "한글 漢字 かな", "https://example.com/❤️ 끝", "1‍🔥"];
+  for (const s of same) {
+    const a = analyze(s);
+    assert.equal(a.weighted, official(s).weightedLength, JSON.stringify(s));
+    assert.equal(a.valid, official(s).valid, JSON.stringify(s));
+  }
+});
+
 // A small seeded generator so a failure can be reproduced.
 function rng(seed) {
   return () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
